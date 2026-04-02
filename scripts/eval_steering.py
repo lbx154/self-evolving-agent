@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ from pse.experience.collector import ExperienceCollector
 from pse.experience.replay_buffer import ReplayBuffer
 from pse.feedback.code_exec import CodeExecutionVerifier
 from pse.runtime.closed_api_agent import ClosedAPIAgent
+from pse.runtime.closed_api_agent import _build_responses_url
 from pse.steering.module import SteeringModule
 from pse.steering.schema import SteeringObservation
 from pse.utils.logging import get_logger
@@ -113,10 +115,14 @@ TRAIN_TASKS = [
 ]
 
 
-def call_api_bare(task: str, api_base: str, model: str, max_tokens: int = 2048) -> str:
+def call_api_bare(task: str, api_base: str, api_key: str, model: str, max_tokens: int = 2048) -> str:
     """Call frozen API directly without steering."""
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     resp = requests.post(
-        f"{api_base}/v1/responses",
+        _build_responses_url(api_base),
+        headers=headers,
         json={"model": model, "input": task, "stream": False, "max_output_tokens": max_tokens},
         timeout=120,
     )
@@ -182,12 +188,13 @@ def evaluate_tasks(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--api-base", default="http://127.0.0.1:18080")
-    parser.add_argument("--model", default="gpt-5.4")
+    parser.add_argument("--api-base", default=os.environ.get("API_BASE", "https://ai4m6.openai.azure.com/openai/v1"))
+    parser.add_argument("--model", default=os.environ.get("MODEL", "gpt-5.4-6"))
     parser.add_argument("--rounds", type=int, default=3, help="Training evolution rounds")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output-dir", default="results")
     args = parser.parse_args()
+    api_key = os.environ.get("OPENAI_API_KEY", "")
 
     random.seed(args.seed)
     output_dir = Path(args.output_dir)
@@ -200,7 +207,7 @@ def main() -> None:
     log.info("\n>>> BASELINE: Frozen API bare")
     baseline = evaluate_tasks(
         EVAL_TASKS,
-        lambda task: call_api_bare(task, args.api_base, args.model),
+        lambda task: call_api_bare(task, args.api_base, api_key, args.model),
         "Baseline (bare API)",
         metrics_path,
     )
@@ -222,6 +229,7 @@ def main() -> None:
 
     agent = ClosedAPIAgent(
         api_base=args.api_base,
+        api_key=api_key,
         model=args.model,
         steering=steering,
         verifier=verifier,

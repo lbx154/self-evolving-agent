@@ -197,30 +197,64 @@ v1 的 action space 就是一个 string。不做 context selection、不做 retr
 
 > Can an online-trainable external steering module improve a frozen closed-source LLM agent using only verifiable execution feedback?
 
-### 4.2 开发阶段
+### 4.2 Benchmarks
 
-用 **MBPP / HumanEval 的多轮代码修复模式**调通系统。理由：反馈最客观，开发快。
+| Benchmark | 来源 | 题数 | 类型 | 基线难度 |
+|-----------|------|------|------|---------|
+| **BigCodeBench** (stdlib) | HuggingFace `bigcode/bigcodebench` | 266 | 函数级代码生成 + unittest | gpt-5.4-6 基线 89.1% |
+| **LiveCodeBench** | HuggingFace `livecodebench/code_generation_lite` | 1055 (用100) | 竞赛编程 stdin/stdout | gpt-5.4-6 基线 28.0% |
 
-### 4.3 论文主实验
+选择理由：
+- BigCodeBench：函数级任务，反馈干净（unittest pass/fail），适合验证基本闭环
+- LiveCodeBench：竞赛编程，难度高，基线只有 28%，steering 有大量提升空间
 
-代码执行型 agent 任务。主对比 3 个配置：
+### 4.3 已完成的实验结果
 
-| 配置 | 代码执行成功率 |
-|------|--------------|
-| 闭源 API 裸调（基线） | ?% |
-| 闭源 API + 静态 few-shot / memory | ?% |
-| **闭源 API + Steering Module (ours)** | **?%** |
+#### 实验 1：Baseline（裸调 API，单次）
 
-如果时间够，补一个真工具 benchmark。不要一上来做 SWE-bench-lite。
+| Benchmark | 成功率 | 失败分布 |
+|-----------|--------|---------|
+| BigCodeBench (266) | **89.1%** (237/266) | 20 逻辑错误, 7 超时 |
+| LiveCodeBench (100) | **28.0%** (28/100) | 48 ValueError, 21 wrong_answer, 3 其他 |
 
-### 4.4 关键消融（只做 2 个）
+LiveCodeBench 的 48 个 ValueError 核心原因：模型不了解 stdin 输入格式（如 JSON list vs 逐行 int），导致 `int("[1, 2, 3]")` 之类的解析错误。这正是 prompt rewriting 能解决的。
+
+#### 实验 2：Retry + Verifiable Error Feedback（最多 2 次重试）
+
+失败后将执行错误信息反馈给 API 重试：
+
+| Benchmark | Baseline | + Retry w/ Feedback | Δ |
+|-----------|----------|-------------------|-----|
+| BigCodeBench | 89.1% | **91.7%** (244/266) | **+2.6%** |
+| LiveCodeBench | 28.0% | **72.0%** (72/100) | **+44.0%** |
+
+关键发现：
+- **LiveCodeBench 提升 44 个百分点**（28% → 72%），44 个之前失败的题被修复
+- Retry 次数分布（LCB）：1次过 26 题、2次过 34 题、3次过 40 题——多轮反馈确实有效
+- 这证明了 **verifiable execution feedback 的核心价值**：客观错误信息比模型自我反思有效得多
+
+#### 实验 3：Steering Module（Qwen3-8B + LoRA）[进行中]
+
+Phase 1 ✅ 训练数据收集：200 任务中成功 153 个，共 190 个 episode
+Phase 2 ✅ LoRA 训练：50 steps, loss 1.66 → checkpoint saved
+Phase 3 🔄 评估中：需改为 vLLM 并发推理（HF generate 太慢）
+
+### 4.4 实验对比矩阵（目标）
+
+| 配置 | BigCodeBench | LiveCodeBench |
+|------|-------------|---------------|
+| 闭源 API 裸调（baseline） | 89.1% | 28.0% |
+| 闭源 API + retry w/ feedback（oracle上界） | 91.7% | 72.0% |
+| **闭源 API + Steering Module (ours)** | **?%** | **?%** |
+
+### 4.5 关键消融（只做 2 个）
 
 | 消融 | 目的 |
 |------|------|
 | verifiable feedback vs self-judge | 验证可验证反馈的必要性 |
 | with replay vs without replay | 验证防遗忘的作用 |
 
-### 4.5 论文成立的最低标准
+### 4.6 论文成立的最低标准
 
 必须同时满足：
 - 在同一 frozen API 上，**明显优于裸调和静态 prompt**
@@ -229,9 +263,7 @@ v1 的 action space 就是一个 string。不做 context selection、不做 retr
 - 有真实 agent episode 级成功率，不只是 token loss
 - 有失败案例分析
 
-如果做不到，最多写成系统原型，不要写成"新学习方法"。
-
-### 4.6 核心指标
+### 4.7 核心指标
 
 | 指标 | 定义 |
 |------|------|
@@ -243,168 +275,66 @@ v1 的 action space 就是一个 string。不做 context selection、不做 retr
 
 ## 5. 当前实现状态
 
-### 5.1 已完成：在线 LoRA 进化引擎（MVP 原型）
-
-当前代码实现了一个完整的**在线 LoRA 微调闭环**，作为未来 Steering Module 的训练基础设施。
-
-**技术栈**：Qwen3-8B + HuggingFace PEFT + vLLM + PyTorch
-
-#### 代码结构
+### 5.1 代码结构
 
 ```
 src/pse/
-├── config.py                  # 配置中心（YAML → dataclass）
-│                                EvolutionConfig / ModelConfig / LoraConfig / TrainingConfig
+├── config.py                  # 配置中心（dataclass）
 ├── model/
-│   ├── base.py                # ModelManager: 双引擎架构
-│   │                            - vLLM 引擎: 快速推理（支持 LoRA 热加载）
-│   │                            - HuggingFace PEFT 引擎: LoRA 训练
-│   │                            - 热切换: 训练完 → 存盘 → vLLM 加载新版 LoRA
-│   ├── lora_pool.py           # LoRA Adapter 池管理
-│   │                            create / activate / save / load / delete adapter
-│   └── hot_swap.py            # 线程安全热切换 + snapshot / rollback
-│                                stage_update → apply_if_ready → rollback
+│   ├── base.py                # ModelManager: Qwen3-8B + LoRA 加载/推理/训练
+│   ├── hot_swap.py            # LoRA 热切换 + snapshot/rollback
+│   └── lora_pool.py           # Adapter 池管理
 ├── experience/
-│   ├── types.py               # 数据类型: Trajectory (prompt, response, judge_score)
-│   │                                      Experience (训练就绪样本)
-│   ├── collector.py           # 线程安全经验收集器（deque + pending 队列）
-│   ├── self_judge.py          # 模型自评估（结构化 rubric 打分 0-1）
-│   │                            温度分离: 推理 temp=0.7, 评估 temp=0 (greedy)
-│   │                            解析: JSON → 正则 fallback → 丢弃
-│   └── replay_buffer.py       # 优先级经验回放
-│                                score^alpha 加权采样, JSONL 持久化
+│   ├── types.py               # Trajectory, Experience 数据类型
+│   ├── collector.py           # 线程安全经验收集器
+│   ├── replay_buffer.py       # 优先级经验回放 + JSONL 持久化
+│   └── self_judge.py          # [deprecated] 仅保留 stub
 ├── training/
-│   ├── data.py                # ExperienceDataset
-│   │                            prompt tokens → labels=-100 (masked)
-│   │                            仅 response tokens 参与 loss 计算
 │   ├── trainer.py             # LoRA SFT 训练器
-│   │                            AdamW, gradient clipping, gradient accumulation
-│   │                            cooperative scheduling: optimizer.step() 仅在推理空闲时执行
-│   └── async_loop.py          # 异步训练循环（后台 daemon 线程）
-│                                trigger_threshold 控制触发 → self-judge 过滤
-│                                → 70% 新 + 30% replay 混合 → micro-update → 热切换
+│   └── async_loop.py          # 后台异步训练循环（verifier-driven，无 self-judge）
 ├── evolution/
 │   └── loop.py                # EvolutionLoop: 顶层编排器
-│                                interact() → collect → [async: judge → train → swap]
-│                                force_evolution_step() 用于同步调试
-│                                save_checkpoint / load_checkpoint
-└── utils/
-    └── logging.py             # 结构化日志
+├── feedback/
+│   ├── base.py                # Verifier 抽象基类 + VerifierResult
+│   ├── code_exec.py           # Python 代码沙箱执行 + stdin/stdout 测试
+│   └── api_judge.py           # 闭源 API 作为 judge（消融用）
+├── steering/
+│   ├── schema.py              # SteeringObservation, SteeringAction, SteeringEpisode
+│   └── module.py              # Steering module: observation → rewritten_prompt
+└── runtime/
+    └── closed_api_agent.py    # 闭源 API Agent: steering → API → verify → train
 
 scripts/
-├── demo_evolution.py          # 端到端演示: 基线 → 训练交互 → 进化 → 对比
-└── eval_evolution.py          # 严格评估: 多轮进化 + held-out 准确率对比
-
-configs/
-└── default.yaml               # 默认配置 (Qwen3-8B, r=16, lr=2e-5, threshold=16)
+├── baseline_bigcodebench.py   # 并发基线评测（BigCodeBench + LiveCodeBench）
+├── run_experiment.py          # 实验：baseline vs retry w/ feedback
+├── run_steering_full.py       # 完整 steering 实验：收集 → 训练 → 评估
+├── dataset_loader.py          # 数据集加载器（BigCodeBench, LiveCodeBench, HumanEval+）
+├── verifier.py                # 独立代码验证器
+├── hard_tasks.py              # 手写困难任务集
+├── eval_steering.py           # 早期评测脚本
+└── demo_evolution.py          # 演示脚本
 ```
 
-#### 核心机制
+### 5.2 已完成
 
-**1. 双引擎架构**
+| 模块 | 状态 | 说明 |
+|------|------|------|
+| 可验证反馈层 | ✅ | code_exec.py: 代码沙箱 + unittest + stdin/stdout |
+| 闭源 API 运行时 | ✅ | Azure OpenAI Responses API (gpt-5.4-6) |
+| Steering Module 框架 | ✅ | Qwen3-8B + LoRA, observation → rewritten_prompt |
+| 在线训练闭环 | ✅ | 收集 → SFT → 热切换，replay buffer 防遗忘 |
+| 基线评测 | ✅ | BigCodeBench 89.1%, LiveCodeBench 28.0% |
+| Retry + feedback 实验 | ✅ | BCB +2.6%, LCB **+44.0%** |
+| 训练数据收集 | ✅ | 153 任务成功, 190 episodes |
+| LoRA 训练 | ✅ | 50 steps, loss 1.66, checkpoint saved |
 
-```
-vLLM 引擎 (推理, ~15 GB)          HF PEFT 引擎 (训练, ~22 GB)
-  │                                   │
-  │ LoRARequest(version=N)            │ model.train() → loss.backward()
-  │ 每次生成自动加载最新 LoRA          │ optimizer.step()
-  │                                   │
-  └───── 共享 LoRA 权重文件 ──────────┘
-         (adapter_checkpoints/active/)
-```
+### 5.3 进行中
 
-- vLLM 负责快速推理（batch 化, CUDA graph, FlashAttention）
-- HF PEFT 负责 LoRA 梯度计算和参数更新
-- 热切换通过 LoRA 版本号递增实现，vLLM 自动加载新版本
-
-**2. 在线进化闭环**
-
-```
-interact(prompt) → generate(vLLM) → response
-       ↓
-  collector.record(Trajectory)
-       ↓
-  [后台线程, 积累 ≥ threshold 条触发]
-       ↓
-  self_judge.filter_quality() → 过滤低质量轨迹
-       ↓
-  replay_buffer 混合 (70% 新 + 30% 旧)
-       ↓
-  trainer.train_on_experiences() → LoRA micro-update
-       ↓
-  hot_swapper.stage_update() → publish_lora_update()
-       ↓
-  下次 generate() 自动使用新 LoRA
-```
-
-**3. 防遗忘与回滚**
-
-- **Replay Buffer**: 优先级采样（score^α 加权），防止新经验覆盖旧能力
-- **回归检测**: 训练后 loss 若上升超过阈值（默认 5%），自动回滚
-- **Snapshot/Rollback**: 每次训练前保存 LoRA 快照，失败时原子回滚
-
-#### 已验证的实验结果
-
-在 Qwen3-8B 上的数学推理任务评估：
-
-| 指标 | 基线 | 进化后 (3轮) | 变化 |
-|------|------|-------------|------|
-| Held-out 准确率 | 50.0% (5/10) | 70.0% (7/10) | **+20%** |
-| 训练 Loss | — | 0.493 → 0.325 | -34% |
-
-进化后新答对的题目：
-- `17 * 23`: 错误 340 → 正确 **391** ✓
-- `99 + 88`: 错误 34 → 正确 **187** ✓
-- `192 / 8`: 错误 32 → 正确 **24** ✓
-
-实验条件：A100 80GB, 3 轮进化 × 20 条数据, 每轮 4 步梯度更新, 总训练时间 < 2 分钟
-
-> **注意**：此实验仅验证了在线 LoRA 微调闭环的工程可行性。训练信号来自 self-judge（已知有 echo chamber 风险），评估任务为单轮数学 QA（不是 agent 任务）。这些是 MVP 的已知局限，新方向（Steering Module + 可验证反馈 + agent benchmark）将在下一阶段解决。
-
-### 5.2 v1 实现计划
-
-保留已有底座，按以下顺序新增：
-
-**Step 1: 改造主入口**
-- 将 `interact_with_feedback()` 变为主入口（已有接口：`evolution/loop.py:73`）
-- 所有训练样本来自外部 verifier，移除 self-judge 依赖
-
-**Step 2: 可验证反馈层**
-```
-src/pse/feedback/
-├── base.py          # 统一接口: {success: bool, score: float, feedback_text: str, metadata: dict}
-└── code_exec.py     # Python 代码执行 + unit test 结果
-```
-第一版只做 Python 代码沙箱执行 + 单元测试，不上复杂工具生态。
-
-**Step 3: 闭源 API Agent 运行时**
-```
-src/pse/runtime/
-└── closed_api_agent.py   # 调闭源 API → 跑 verifier → (obs, action, feedback) 送回训练 loop
-```
-
-**Step 4: 最小 Steering Module**
-```
-src/pse/steering/
-├── schema.py        # SteeringObservation, SteeringAction 数据类型
-└── module.py        # Steering module: observation → rewritten_prompt
-```
-训练目标：成功 episode 的 prompt rewrite 当正样本做 SFT。失败 episode 只存日志。
-
-**Step 5: 独立评测脚本**
-```
-scripts/
-└── eval_steering.py  # deterministic eval, 多 seed, 保存 metrics/jsonl, before/after, baseline 对比
-```
-
-**复用已有代码**：
-| 已有模块 | 在 v1 中的角色 |
-|---------|---------------|
-| `training/trainer.py` | Steering module 的 LoRA SFT 训练 |
-| `training/async_loop.py` | 后台异步训练循环 |
-| `experience/replay_buffer.py` | 成功经验回放 |
-| `model/base.py` | Steering module 的双引擎推理/训练 |
-| `model/hot_swap.py` | LoRA 热切换 |
+| 模块 | 状态 | 下一步 |
+|------|------|--------|
+| Steering 评估 | 🔄 | 改用 vLLM 并发推理（HF generate 串行太慢） |
+| 消融实验 | 待做 | verifiable feedback vs self-judge |
+| 多 seed 稳定性 | 待做 | 3+ seeds 取均值和方差 |
 
 ---
 

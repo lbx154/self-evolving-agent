@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import re
 import time
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from pse.config import EvolutionConfig
 from pse.evolution.loop import EvolutionLoop
@@ -54,6 +58,14 @@ EVAL_SET = [
 ]
 
 
+def format_task(question: str) -> str:
+    return (
+        "Solve the arithmetic problem. "
+        "Return only the final numeric answer, with no explanation.\n\n"
+        f"Question: {question}"
+    )
+
+
 def extract_number(text: str) -> str | None:
     """Extract the final numeric answer from model output."""
     # Look for patterns like "= 70", "Answer: 70", "is 70", "**70**"
@@ -78,7 +90,7 @@ def evaluate(evo: EvolutionLoop, eval_set: list[tuple[str, str]], label: str) ->
     results = []
 
     for question, expected in eval_set:
-        response = evo.model_manager.generate(question, max_new_tokens=128)
+        response = evo.model_manager.generate(format_task(question), max_new_tokens=128, temperature=0.0)
         predicted = extract_number(response)
         is_correct = predicted == expected
         if is_correct:
@@ -104,10 +116,11 @@ def evaluate(evo: EvolutionLoop, eval_set: list[tuple[str, str]], label: str) ->
 
 def main() -> None:
     config = EvolutionConfig.from_yaml("configs/default.yaml")
+    config.model.inference_backend = "hf"
+    config.model.disable_thinking = True
     config.training.trigger_threshold = 5
     config.training.max_steps_per_update = 30  # More training steps
     config.training.micro_batch_size = 4
-    config.training.gradient_accumulation_steps = 2
     config.training.learning_rate = 5e-5  # Slightly higher LR for faster learning
     config.self_judge.score_threshold = 0.5  # Accept more samples
     config.rollback_on_regression = False  # Don't rollback during aggressive training
@@ -126,7 +139,7 @@ def main() -> None:
     for round_num in range(3):
         log.info("\n--- Training Round %d ---", round_num + 1)
         for q, _a in TRAIN_SET:
-            evo.interact(q, max_new_tokens=128)
+            evo.interact(format_task(q), max_new_tokens=128)
 
         # Force evolution step
         stats = evo.force_evolution_step()

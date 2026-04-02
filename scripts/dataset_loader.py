@@ -122,11 +122,17 @@ def load_livecodebench(
                        "test4.jsonl", "test5.jsonl", "test6.jsonl"]
 
     all_data = []
+    stop_early = False
     for fname in test_files:
         path = hf_hub_download("livecodebench/code_generation_lite", fname, repo_type="dataset")
         with open(path) as f:
             for line in f:
                 all_data.append(json.loads(line))
+                if max_tasks is not None and difficulty is None and len(all_data) >= max_tasks:
+                    stop_early = True
+                    break
+        if stop_early:
+            break
 
     tasks = []
     for item in all_data:

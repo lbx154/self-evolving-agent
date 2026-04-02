@@ -16,6 +16,10 @@ from __future__ import annotations
 
 import argparse
 import time
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from pse.config import EvolutionConfig
 from pse.utils.logging import get_logger
@@ -45,8 +49,17 @@ EVAL_PROBLEMS = [
 ]
 
 
+def format_task(problem: str) -> str:
+    return (
+        "Solve the problem. Return only the final answer, with no explanation.\n\n"
+        f"Question: {problem}"
+    )
+
+
 def run_demo(config_path: str, sync: bool = False) -> None:
     config = EvolutionConfig.from_yaml(config_path)
+    config.model.inference_backend = "hf"
+    config.model.disable_thinking = True
 
     # For demo, lower thresholds for faster iteration
     config.training.trigger_threshold = 5
@@ -54,7 +67,7 @@ def run_demo(config_path: str, sync: bool = False) -> None:
     config.self_judge.max_judge_tokens = 128
 
     log.info("=== PSE-Agent Demo ===")
-    log.info("Model: %s", config.model.model_name_or_path)
+    log.info("Model: %s", config.model.name)
     log.info("Mode: %s", "synchronous" if sync else "asynchronous")
 
     from pse.evolution.loop import EvolutionLoop
@@ -66,7 +79,7 @@ def run_demo(config_path: str, sync: bool = False) -> None:
     log.info("\n--- Baseline Evaluation ---")
     baseline_responses = {}
     for prob in EVAL_PROBLEMS:
-        resp = evo.model_manager.generate(prob, max_new_tokens=MAX_NEW_TOKENS)
+        resp = evo.model_manager.generate(format_task(prob), max_new_tokens=MAX_NEW_TOKENS, temperature=0.0)
         baseline_responses[prob] = resp
         log.info("Q: %s", prob)
         log.info("A: %s", resp[:120])
@@ -77,7 +90,7 @@ def run_demo(config_path: str, sync: bool = False) -> None:
     if sync:
         # Synchronous mode: interact then force evolution step
         for i, prob in enumerate(TRAIN_PROBLEMS):
-            resp = evo.interact(prob, max_new_tokens=MAX_NEW_TOKENS)
+            resp = evo.interact(format_task(prob), max_new_tokens=MAX_NEW_TOKENS)
             log.info("[%d/%d] Q: %s → A: %s", i + 1, len(TRAIN_PROBLEMS), prob, resp[:80])
 
             if (i + 1) % config.training.trigger_threshold == 0:
@@ -88,7 +101,7 @@ def run_demo(config_path: str, sync: bool = False) -> None:
         # Async mode: start background training
         evo.start_evolution()
         for i, prob in enumerate(TRAIN_PROBLEMS):
-            resp = evo.interact(prob, max_new_tokens=MAX_NEW_TOKENS)
+            resp = evo.interact(format_task(prob), max_new_tokens=MAX_NEW_TOKENS)
             log.info("[%d/%d] Q: %s → A: %s", i + 1, len(TRAIN_PROBLEMS), prob, resp[:80])
             time.sleep(0.5)  # Give training thread time to process
 
@@ -100,7 +113,7 @@ def run_demo(config_path: str, sync: bool = False) -> None:
     # -- Post-evolution evaluation --
     log.info("\n--- Post-Evolution Evaluation ---")
     for prob in EVAL_PROBLEMS:
-        resp = evo.model_manager.generate(prob, max_new_tokens=MAX_NEW_TOKENS)
+        resp = evo.model_manager.generate(format_task(prob), max_new_tokens=MAX_NEW_TOKENS, temperature=0.0)
         log.info("Q: %s", prob)
         log.info("Baseline: %s", baseline_responses[prob][:120])
         log.info("Evolved:  %s", resp[:120])

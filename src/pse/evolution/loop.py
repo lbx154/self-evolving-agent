@@ -3,6 +3,7 @@ from pathlib import Path
 from pse.config import EvolutionConfig
 from pse.experience.collector import ExperienceCollector
 from pse.experience.replay_buffer import ReplayBuffer
+from pse.experience.self_judge import SelfJudge
 from pse.experience.types import Experience, Trajectory
 from pse.model.base import ModelManager
 from pse.model.lora_pool import LoraAdapterPool
@@ -17,11 +18,23 @@ class EvolutionLoop:
         self.collector = ExperienceCollector()
         self.replay_buffer = ReplayBuffer(max_size=config.replay_buffer.max_size, priority_alpha=config.replay_buffer.priority_alpha)
         self._pool: LoraAdapterPool | None = None; self._async: AsyncTrainingLoop | None = None
+        self._judge: SelfJudge | None = None
 
     def initialize(self):
         log.info("Initializing EvolutionLoop..."); self.model_manager.load_model()
         self._pool = LoraAdapterPool(self.model_manager.get_model(), self.config.lora)
-        self._async = AsyncTrainingLoop(model_manager=self.model_manager, collector=self.collector, replay_buffer=self.replay_buffer, config=self.config)
+        self._judge = SelfJudge(
+            self.model_manager,
+            score_threshold=self.config.self_judge.score_threshold,
+            max_tokens=self.config.self_judge.max_judge_tokens,
+        )
+        self._async = AsyncTrainingLoop(
+            model_manager=self.model_manager,
+            collector=self.collector,
+            replay_buffer=self.replay_buffer,
+            config=self.config,
+            self_judge=self._judge,
+        )
         log.info("EvolutionLoop initialized")
 
     def start_evolution(self):
@@ -31,10 +44,25 @@ class EvolutionLoop:
     def stop_evolution(self):
         if self._async: self._async.stop()
 
+    def interact(self, task: str, max_new_tokens: int = 128) -> str:
+        if self._judge is None:
+            raise RuntimeError("Call initialize() first")
+        response = self.model_manager.generate(task, max_new_tokens=max_new_tokens, temperature=0.7)
+        self.collector.record(
+            Trajectory(
+                prompt=task,
+                response=response,
+                feedback="",
+                judge_score=None,
+                is_success=False,
+            )
+        )
+        return response
+
     def force_evolution_step(self) -> dict:
         pending = self.collector.get_pending()
         if not pending: return {"status": "no_pending", "steps": 0}
-        good = [t for t in pending if t.is_success]
+        good = self._judge.filter_quality(pending) if self._judge else [t for t in pending if t.is_success]
         self.collector.mark_processed({t.id for t in pending})
         if not good: return {"status": "no_success", "total": len(pending), "steps": 0}
         exps = []
@@ -45,15 +73,21 @@ class EvolutionLoop:
         n_rep = max(1, int(len(exps) * cfg.replay_mix_ratio / (1 - cfg.replay_mix_ratio)))
         batch = exps + self.replay_buffer.sample(n_rep)
         sw = self.model_manager.hot_swapper; snap = sw.snapshot()
-        trainer = LoRASFTTrainer(self.model_manager.get_model(), self.model_manager.get_tokenizer(), cfg)
+        trainer = LoRASFTTrainer(
+            self.model_manager.get_model(),
+            self.model_manager.get_tokenizer(),
+            cfg,
+            disable_thinking=self.config.model.disable_thinking,
+        )
         stats = trainer.train_on_experiences(batch)
         if stats["steps"] > 0:
-            sw.stage_update(trainer.get_lora_state_dict()); sw.apply_if_ready()
+            sw.stage_update(trainer.get_lora_state_dict()); sw.apply_if_ready(); self.model_manager.sync_inference_adapter()
         return {"status": "ok", "total": len(pending), "successful": len(good), **stats}
 
     def status(self) -> dict:
         r = {"collector": self.collector.stats(), "replay_buffer_size": self.replay_buffer.size(),
-             "lora_updates": self.model_manager.hot_swapper.update_count if self.model_manager.hot_swapper else 0}
+             "lora_updates": self.model_manager.hot_swapper.update_count if self.model_manager.hot_swapper else 0,
+             "inference_backend": self.model_manager.inference_backend}
         if self._async: r["training"] = self._async.get_stats()
         if self._pool: r["adapters"] = self._pool.list_adapters()
         return r
@@ -66,3 +100,13 @@ class EvolutionLoop:
     def load_checkpoint(self, path: str | Path):
         p = Path(path)
         if (p / "replay_buffer.jsonl").exists(): self.replay_buffer.load(p / "replay_buffer.jsonl")
+        adapter_dir = p / "adapter"
+        adapter_weights = adapter_dir / "adapter_model.safetensors"
+        if adapter_weights.exists():
+            from safetensors.torch import load_file
+            sw = self.model_manager.hot_swapper
+            if sw is None:
+                raise RuntimeError("ModelManager hot swapper is not initialized")
+            sw.stage_update(load_file(str(adapter_weights)))
+            sw.apply_if_ready()
+            self.model_manager.sync_inference_adapter(force=True)

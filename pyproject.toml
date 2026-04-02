@@ -15,6 +15,7 @@ dependencies = [
     "trl>=0.7",
     "datasets>=2.14",
     "pyyaml>=6.0",
+    "requests>=2.31",
 ]
 
 [project.optional-dependencies]
